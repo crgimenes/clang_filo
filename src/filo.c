@@ -91,6 +91,10 @@ static void fail_memory(filo_ctx *ctx, const char *which, size_t cap) {
     (void)filo_fail(ctx, msg);
 }
 
+static size_t round8(size_t n) {
+    return (n + 7U) & ~(size_t)7U;
+}
+
 static void *ralloc(filo_ctx *ctx, size_t n) {
     void *p = arena_alloc(&ctx->run, n);
     if (p == NULL) {
@@ -2317,18 +2321,22 @@ static int eval_let(filo_ctx *ctx, const filo_instr *in, filo_value *out) {
     }
     size_t mark = ctx->run.used;
     uint64_t escapes = ctx->escapes;
-    frame *f = ralloc(ctx, sizeof(frame));
-    if (f == NULL) {
+    /* one allocation, each part rounded as ralloc rounds it: the arena
+       fills at the same let it did when they were two */
+    size_t sf = round8(sizeof(frame));
+    uint8_t *p = ralloc(ctx, sf + round8(sizeof(filo_value) * n));
+    if (p == NULL) {
         return FILO_ERR;
     }
+    frame *f = (void *)p;
     f->slots = NULL;
     f->n = n;
     if (n > 0) {
-        f->slots = ralloc(ctx, sizeof(filo_value) * n);
-        if (f->slots == NULL) {
-            return FILO_ERR;
+        f->slots = (void *)(p + sf);
+        /* not memset: with n unknown it is a libc call on every let */
+        for (uint32_t i = 0; i < n; i++) {
+            memset(&f->slots[i], 0, sizeof(f->slots[i]));
         }
-        memset(f->slots, 0, sizeof(filo_value) * n);
     }
     f->parent = ctx->frame;
     frame *old = ctx->frame;
@@ -4814,10 +4822,6 @@ struct bc_act {
     size_t mark; /* the run arena before the call, for its region */
     uint64_t escapes;
 };
-
-static size_t round8(size_t n) {
-    return (n + 7U) & ~(size_t)7U;
-}
 
 /* One allocation for the activation, its frame, slots and stack, each part
    rounded as ralloc rounds it: the arena fills at the same call it did when
