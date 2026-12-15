@@ -973,6 +973,205 @@ static void test_host_compares_and_coerces(void) {
     CHECK(strstr(filo_error(&CTX), "expected list, got tuple") != NULL);
 }
 
+/* ---- fast paths: the tree and the VM do the arithmetic builtins and the
+   constants and locals in line; nothing they give may differ ---- */
+
+/* What src gives, in the tree or as a unit: the value as text with its
+   kind, or the builtin's own error, past the context the call adds. */
+static void outcome(const char *src, bool vm, char *dst, size_t cap) {
+    start();
+    filo_value v = {0};
+    int rc = FILO_ERR;
+    if (vm) {
+        const char *one[] = {src};
+        size_t len = build(one, 1);
+        const filo_unit *u = NULL;
+        CHECK(filo_bc_load(&CTX, unit_buf, len, &u) == FILO_OK);
+        rc = filo_bc_run(&CTX, u, "e0", NULL, &v);
+    } else {
+        rc = run(src, &v);
+    }
+    if (rc != FILO_OK) {
+        const char *msg = filo_error(&CTX);
+        const char *own = strstr(msg, "in builtin");
+        (void)snprintf(dst, cap, "error %s", own != NULL ? own : msg);
+        return;
+    }
+    char text[128];
+    size_t n = 0;
+    CHECK(filo_value_text(&CTX, &v, text, sizeof(text), &n) == FILO_OK && n < sizeof(text));
+    (void)snprintf(dst, cap, "%d %.*s", (int)v.kind, (int)n, text);
+}
+
+/* A builtin called as a value never takes the fast path, so it says what
+   the fast path must give: -0, NaN, the infinities, remainders of either
+   sign around 2^53, and values of the wrong kind. */
+static void test_fast_arithmetic_is_the_builtins(void) {
+    static const char *const vals[] = {
+        "0",
+        "(- 0)",
+        "1",
+        "-1",
+        "2",
+        "-2",
+        "3",
+        "-7",
+        "7.5",
+        "-7.5",
+        "0.5",
+        "1e308",
+        "-1e308",
+        "4.9e-324",
+        "9007199254740991",
+        "-9007199254740991",
+        "9007199254740992",
+        "(number \"inf\")",
+        "(number \"-inf\")",
+        "(number \"nan\")",
+        "\"a\"",
+        "#t",
+    };
+    static const char *const ops[] = {"+", "-", "*", "/", "%", "<", "<=", ">", ">=", "=", "!="};
+    size_t nv = sizeof(vals) / sizeof(vals[0]);
+    char fast[256];
+    char slow[256];
+    char want[128];
+    char got[128];
+    for (int vm = 0; vm < 2; vm++) {
+        for (size_t o = 0; o < sizeof(ops) / sizeof(ops[0]); o++) {
+            for (size_t i = 0; i < nv; i++) {
+                for (size_t j = 0; j < nv; j++) {
+                    (void)snprintf(fast, sizeof(fast),
+                                   "(let ((a ((fn (q) q) %s)) (b ((fn (q) q) %s))) (%s a b))",
+                                   vals[i], vals[j], ops[o]);
+                    (void)snprintf(slow, sizeof(slow),
+                                   "(let ((a ((fn (q) q) %s)) (b ((fn (q) q) %s)) (f ((fn (q) q) "
+                                   "%s))) (f a b))",
+                                   vals[i], vals[j], ops[o]);
+                    outcome(fast, vm != 0, got, sizeof(got));
+                    outcome(slow, vm != 0, want, sizeof(want));
+                    if (strcmp(got, want) != 0) {
+                        printf("FAIL %s (%s): %s, want %s\n", fast, vm != 0 ? "vm" : "tree", got,
+                               want);
+                        failures++;
+                    }
+                }
+            }
+        }
+        for (size_t i = 0; i < nv; i++) {
+            (void)snprintf(fast, sizeof(fast), "(let ((a ((fn (q) q) %s))) (not a))", vals[i]);
+            (void)snprintf(slow, sizeof(slow),
+                           "(let ((a ((fn (q) q) %s)) (f ((fn (q) q) not))) (f a))", vals[i]);
+            outcome(fast, vm != 0, got, sizeof(got));
+            outcome(slow, vm != 0, want, sizeof(want));
+            if (strcmp(got, want) != 0) {
+                printf("FAIL %s (%s): %s, want %s\n", fast, vm != 0 ? "vm" : "tree", got, want);
+                failures++;
+            }
+        }
+    }
+}
+
+static bool never_stop(void *user) {
+    (void)user;
+    return false;
+}
+
+/* What a run of src gave under limits: the value or the error, where, and
+   the steps. */
+static void run_record(const filo_host *host, const char *src, const filo_limits *limits, char *dst,
+                       size_t cap) {
+    filo_init(&CTX, host, persistent_mem, sizeof(persistent_mem), run_mem, sizeof(run_mem));
+    filo_prog prog;
+    CHECK(filo_compile(&CTX, (const uint8_t *)src, strlen(src), &prog) == FILO_OK);
+    filo_value v = {0};
+    int rc = filo_run(&CTX, &prog, limits, &v);
+    uint32_t line = 0;
+    uint32_t col = 0;
+    bool at = filo_error_at(&CTX, &line, &col);
+    char text[64] = {0};
+    size_t n = 0;
+    if (rc == FILO_OK) {
+        CHECK(filo_value_text(&CTX, &v, text, sizeof(text), &n) == FILO_OK && n < sizeof(text));
+    }
+    (void)snprintf(dst, cap, "%d %u %.*s %s %d:%u:%u", rc, CTX.steps, (int)n, text,
+                   rc == FILO_OK ? "" : filo_error(&CTX), at, line, col);
+}
+
+/* The tree takes a constant or a local in line only when nothing polls the
+   run; with should_stop set, every node goes the long way. Each step limit,
+   and the evaluation depth limit, must land on the same node either way. */
+static void test_fast_leaves_step_as_nodes(void) {
+    filo_host polled = filo_libc_host;
+    polled.should_stop = never_stop;
+    static const char *const srcs[] = {
+        "(do (def fib (fn (n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))) (fib 6))",
+        "(fold (fn (a x) (let ((y (* x 2))) (if (> y 4) (+ a y) a))) 0 (range 12))",
+        "(do (def s (fn (n) (if (= n 0) 0 (+ n (s (- n 1)))))) (s 300))",
+        "(do (def s (fn (n) (if (= n 0) 0 (+ (s (- n 1)) n)))) (s 300))",
+        "(do (def s (fn (n) (if (= n 0) 0 (do (+ (s (- n 1)) n))))) (s 300))",
+        "(do (def s (fn (n) (if (= n 0) 0 (do (do (- n (s (- n 1)))))))) (s 300))",
+    };
+    char fast[FILO_ERROR_MAX + 128];
+    char slow[FILO_ERROR_MAX + 128];
+    for (size_t i = 0; i < sizeof(srcs) / sizeof(srcs[0]); i++) {
+        filo_limits all = {0, 1000};
+        run_record(&filo_libc_host, srcs[i], &all, fast, sizeof(fast));
+        run_record(&polled, srcs[i], &all, slow, sizeof(slow));
+        CHECK(strcmp(fast, slow) == 0);
+        uint32_t steps = CTX.steps;
+        for (uint32_t l = 1; l <= steps && l <= 2000; l++) {
+            filo_limits lim = {l, 1000};
+            run_record(&filo_libc_host, srcs[i], &lim, fast, sizeof(fast));
+            run_record(&polled, srcs[i], &lim, slow, sizeof(slow));
+            if (strcmp(fast, slow) != 0) {
+                printf("FAIL %s at %u steps: %s, want %s\n", srcs[i], l, fast, slow);
+                failures++;
+                break;
+            }
+        }
+    }
+}
+
+/* The fast path's failing argument carries the context the builtin call
+   gives it. */
+static void test_fast_argument_errors_say_which(void) {
+    start();
+    filo_value v = {0};
+    CHECK(run("(let ((x ((fn (q) q) 1))) (+ x (head (list))))", &v) == FILO_ERR);
+    CHECK(strstr(filo_error(&CTX), "while evaluating arguments for \"+\": argument 1: ") != NULL);
+}
+
+/* A call's slots past its arguments start out empty, as a debugger shows
+   them, even where an earlier run left values in the arena. */
+static void test_paused_calls_start_with_empty_slots(void) {
+    start();
+    const char *src[] = {"(def g (fn (x) (let ((y (* x 2)) (z (+ x 1))) (+ y z)))) (g 3)"};
+    size_t len = build(src, 1);
+    const filo_unit *u = NULL;
+    CHECK(filo_bc_load(&CTX, unit_buf, len, &u) == FILO_OK);
+    filo_value v = {0};
+    CHECK(run("(length (map (fn (x) (+ x 0.5)) (range 3000)))", &v) == FILO_OK);
+    CHECK(filo_bc_begin(&CTX, u, "e0", NULL) == FILO_PAUSED);
+    filo_bc_frame fr[4];
+    CHECK(filo_bc_frames(&CTX, fr, 4) == 1);
+    uint32_t entry = fr[0].fn;
+    bool inside = false;
+    int rc = FILO_PAUSED;
+    while (rc == FILO_PAUSED) {
+        uint32_t n = filo_bc_frames(&CTX, fr, 4);
+        if (n == 2 && fr[0].fn != entry && fr[0].nslots == 3) {
+            inside = true;
+            double y = fr[0].slots[1].u.num;
+            double z = fr[0].slots[2].u.num;
+            CHECK(fr[0].slots[1].kind == FILO_NUMBER && (y == 0 || y == 6));
+            CHECK(fr[0].slots[2].kind == FILO_NUMBER && (z == 0 || z == 4));
+        }
+        rc = filo_bc_resume(&CTX, 1, &v);
+    }
+    CHECK(rc == FILO_OK && v.u.num == 10 && inside);
+}
+
 int main(void) {
     test_host_compares_and_coerces();
     filo_libc_install();
@@ -1008,6 +1207,10 @@ int main(void) {
     test_bc_persists_what_closures_read();
     test_bc_and_ir_call_each_other();
     test_bc_sealed_context_refuses_unknown_globals();
+    test_fast_arithmetic_is_the_builtins();
+    test_fast_leaves_step_as_nodes();
+    test_fast_argument_errors_say_which();
+    test_paused_calls_start_with_empty_slots();
     if (failures > 0) {
         printf("%d failure(s)\n", failures);
         return 1;

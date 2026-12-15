@@ -7,6 +7,17 @@
 
 /* ---------------------------------------------------------------- memory */
 
+/* Where the compilers' inlining costs the hot paths: a helper left as a
+   call, or a big function merged into a small caller, whose frame every
+   call then pays. */
+#ifdef __GNUC__
+#define FILO_HOT_INLINE __attribute__((always_inline)) inline
+#define FILO_NOINLINE __attribute__((noinline))
+#else
+#define FILO_HOT_INLINE inline
+#define FILO_NOINLINE
+#endif
+
 static void *arena_alloc(filo_arena *a, size_t n) {
     size_t room = a->cap - a->used - a->top;
     /* compared before rounding up: n + 7 wraps near SIZE_MAX, and an
@@ -423,13 +434,9 @@ static void region_move_down(uint8_t *dst, const uint8_t *src, size_t n) {
 }
 
 /* Gives the arena back to mark, bringing out with it. */
-static void region_release(filo_ctx *ctx, size_t mark, filo_value *out) {
+static void region_release_slow(filo_ctx *ctx, size_t mark, filo_value *out) {
     uint8_t *base = ctx->run.base;
     const uint8_t *hi = base + ctx->run.cap;
-    if (out->kind == FILO_NUMBER || out->kind == FILO_BOOL) {
-        ctx->run.used = mark;
-        return;
-    }
     if (out->kind == FILO_LIST || out->kind == FILO_TUPLE) {
         size_t top = ctx->run.used;
         filo_value copy = {0};
@@ -462,6 +469,14 @@ static void region_release(filo_ctx *ctx, size_t mark, filo_value *out) {
     region_move_down(base + mark, p, len);
     out->u.str.ptr = base + mark;
     ctx->run.used = mark + ((len + 7U) & ~(size_t)7U);
+}
+
+static inline void region_release(filo_ctx *ctx, size_t mark, filo_value *out) {
+    if (out->kind == FILO_NUMBER || out->kind == FILO_BOOL) {
+        ctx->run.used = mark;
+        return;
+    }
+    region_release_slow(ctx, mark, out);
 }
 
 /* What list, tuple and every host builtin build from values they were
@@ -1048,6 +1063,7 @@ typedef struct {
    persistent arena. */
 struct filo_instr {
     uint8_t op;
+    uint8_t fop;   /* OP_CALLB: what fast_num does inline, FOP_NONE for nothing */
     uint32_t line; /* of the node it was lowered from; 0 when made up */
     uint32_t col;
     uint32_t a;
@@ -1065,6 +1081,26 @@ struct filo_instr {
 };
 
 #endif
+
+/* Builtins done inline on numbers and booleans by fast_num. */
+enum {
+    FOP_NONE,
+    FOP_ADD,
+    FOP_SUB,
+    FOP_MUL,
+    FOP_DIV,
+    FOP_MOD,
+    FOP_LT,
+    FOP_LE,
+    FOP_GT,
+    FOP_GE,
+    FOP_EQ,
+    FOP_NE,
+    FOP_NOT,
+};
+enum { FAST_ARGS_MAX = 2 };
+static uint8_t fast_op(filo_builtin fn);
+static FILO_HOT_INLINE bool fast_num(uint8_t fop, const filo_value *v, uint32_t n, filo_value *out);
 
 typedef struct frame frame;
 struct frame {
@@ -1777,6 +1813,7 @@ static const filo_instr *lower_list(lowerer *lw, const node *list) {
         }
         in->name = elems[0]->name;
         in->fn = elems[0]->fn;
+        in->fop = fast_op(in->fn);
         in->args = elems + 1;
         in->nargs = n - 1;
         return in;
@@ -1909,19 +1946,23 @@ static int ir_run_func(filo_ctx *ctx, const filo_func *fn, filo_value *slots, ui
                        filo_value *out);
 #endif
 
+static int fail_builtin(filo_ctx *ctx, const char *before, const char *name) {
+    if (ctx->signal == SIG_NONE) {
+        char prefix[FILO_ERROR_MAX];
+        size_t k = cstr_copy(prefix, sizeof(prefix), before);
+        k += cstr_copy(prefix + k, sizeof(prefix) - k, name);
+        (void)cstr_copy(prefix + k, sizeof(prefix) - k, "\": ");
+        (void)prefix_error(ctx, prefix);
+    }
+    return FILO_ERR;
+}
+
 /* A builtin called by entry, its failure prefixed with its name as the
    interpreter prefixes it. */
 static int call_entry(filo_ctx *ctx, const filo_builtin_entry *e, const filo_value *args,
                       uint32_t n, filo_value *out) {
     if (e->fn(ctx, args, n, out) != FILO_OK) {
-        if (ctx->signal == SIG_NONE) {
-            char prefix[FILO_ERROR_MAX];
-            size_t k = cstr_copy(prefix, sizeof(prefix), "in builtin \"");
-            k += cstr_copy(prefix + k, sizeof(prefix) - k, e->name);
-            (void)cstr_copy(prefix + k, sizeof(prefix) - k, "\": ");
-            (void)prefix_error(ctx, prefix);
-        }
-        return FILO_ERR;
+        return fail_builtin(ctx, "in builtin \"", e->name);
     }
     return FILO_OK;
 }
@@ -2044,24 +2085,37 @@ static int call_builtin(filo_ctx *ctx, const char *name, filo_builtin fn,
     uint64_t escapes = ctx->escapes;
     filo_value *vals = NULL;
     if (eval_args(ctx, args, n, &vals) != FILO_OK) {
-        if (ctx->signal == SIG_NONE) {
-            char prefix[FILO_ERROR_MAX];
-            size_t k = cstr_copy(prefix, sizeof(prefix), "while evaluating arguments for \"");
-            k += cstr_copy(prefix + k, sizeof(prefix) - k, name);
-            (void)cstr_copy(prefix + k, sizeof(prefix) - k, "\": ");
-            (void)prefix_error(ctx, prefix);
-        }
-        return FILO_ERR;
+        return fail_builtin(ctx, "while evaluating arguments for \"", name);
     }
     if (fn(ctx, vals, n, out) != FILO_OK) {
-        if (ctx->signal == SIG_NONE) {
-            char prefix[FILO_ERROR_MAX];
-            size_t k = cstr_copy(prefix, sizeof(prefix), "in builtin \"");
-            k += cstr_copy(prefix + k, sizeof(prefix) - k, name);
-            (void)cstr_copy(prefix + k, sizeof(prefix) - k, "\": ");
-            (void)prefix_error(ctx, prefix);
+        return fail_builtin(ctx, "in builtin \"", name);
+    }
+    if (ctx->escapes == escapes) {
+        region_release(ctx, mark, out);
+    }
+    return FILO_OK;
+}
+
+/* call_builtin for the builtins fast_num knows, with the arguments kept on
+   the C stack: those builtins hold on to nothing they are given. */
+static FILO_NOINLINE int call_fast(filo_ctx *ctx, const filo_instr *in, filo_value *out) {
+    filo_value vals[FAST_ARGS_MAX] = {0};
+    uint32_t n = in->nargs;
+    if (n > FAST_ARGS_MAX) {
+        return call_builtin(ctx, in->name, in->fn, in->args, n, out);
+    }
+    size_t mark = ctx->run.used;
+    uint64_t escapes = ctx->escapes;
+    for (uint32_t i = 0; i < n; i++) {
+        if (eval(ctx, in->args[i], &vals[i]) != FILO_OK) {
+            if (ctx->signal == SIG_NONE) {
+                (void)fail_argument(ctx, i);
+            }
+            return fail_builtin(ctx, "while evaluating arguments for \"", in->name);
         }
-        return FILO_ERR;
+    }
+    if (!fast_num(in->fop, vals, n, out) && in->fn(ctx, vals, n, out) != FILO_OK) {
+        return fail_builtin(ctx, "in builtin \"", in->name);
     }
     if (ctx->escapes == escapes) {
         region_release(ctx, mark, out);
@@ -2311,12 +2365,12 @@ static int eval_set(filo_ctx *ctx, const filo_instr *in, filo_value *out) {
     case OP_LOCAL: {
         frame *f = ctx->frame;
         for (uint32_t i = 0; i < target->a; i++) {
-            f = f->parent;
+            f = f->parent; // NOLINT(clang-analyzer-core.NullDereference)
         }
         if (target->a > 0) {
             ctx->escapes++; /* an enclosing scope now holds it */
         }
-        f->slots[target->b] = v;
+        f->slots[target->b] = v; // NOLINT(clang-analyzer-core.NullDereference)
         *out = v;
         return FILO_OK;
     }
@@ -2396,7 +2450,7 @@ static int failed_at(filo_ctx *ctx, const filo_instr *in, int rc) {
     return rc;
 }
 
-static int eval(filo_ctx *ctx, const filo_instr *in, filo_value *out) {
+static FILO_NOINLINE int eval_node(filo_ctx *ctx, const filo_instr *in, filo_value *out) {
     if (ctx->host.should_stop != NULL && ctx->host.should_stop(ctx->host.user)) {
         return failed_at(ctx, in, filo_fail(ctx, "execution cancelled"));
     }
@@ -2503,6 +2557,10 @@ static int eval(filo_ctx *ctx, const filo_instr *in, filo_value *out) {
         rc = eval_signal(ctx, in, SIG_RETURN);
         break;
     case OP_CALLB:
+        if (in->fop != FOP_NONE) {
+            rc = call_fast(ctx, in, out);
+            break;
+        }
         rc = call_builtin(ctx, in->name, in->fn, in->args, in->nargs, out);
         break;
     case OP_CALL:
@@ -2514,6 +2572,24 @@ static int eval(filo_ctx *ctx, const filo_instr *in, filo_value *out) {
     }
     ctx->depth--;
     return failed_at(ctx, in, rc);
+}
+
+/* A constant or a local is a step like any node, taken here when nothing can
+   stop it, without eval_node's frame: most nodes are these. */
+static int eval(filo_ctx *ctx, const filo_instr *in, filo_value *out) {
+    if ((in->op == OP_CONST || (in->op == OP_LOCAL && in->a == 0)) &&
+        ctx->host.should_stop == NULL && ctx->depth < FILO_EVAL_DEPTH_MAX &&
+        (ctx->limits.step_limit == 0 || ctx->steps < ctx->limits.step_limit)) {
+        ctx->steps++;
+        if (in->op == OP_CONST) {
+            *out = in->val;
+            return FILO_OK;
+        }
+        const frame *f = ctx->frame;
+        *out = f->slots[in->b]; // NOLINT(clang-analyzer-core.NullDereference)
+        return FILO_OK;
+    }
+    return eval_node(ctx, in, out);
 }
 
 #endif
@@ -2978,6 +3054,7 @@ struct bc_fn {
 typedef struct {
     const filo_builtin_entry *builtin;
     uint32_t sym; /* when builtin is NULL */
+    uint8_t fop;
 } bc_imported;
 
 struct filo_unit {
@@ -4215,7 +4292,9 @@ static int bc_load_imports(filo_ctx *ctx, bc_rd *r, filo_unit *u, bc_missing *m)
         }
         u->imports[i].builtin = builtin_by_name(ctx, name.ptr, name.len);
         u->imports[i].sym = 0;
+        u->imports[i].fop = FOP_NONE;
         if (u->imports[i].builtin != NULL) {
+            u->imports[i].fop = fast_op(u->imports[i].builtin->fn);
             continue;
         }
         int32_t id = symbol_find(ctx, name.ptr, name.len);
@@ -4640,44 +4719,54 @@ struct bc_act {
     uint64_t escapes;
 };
 
+static size_t round8(size_t n) {
+    return (n + 7U) & ~(size_t)7U;
+}
+
+/* One allocation for the activation, its frame, slots and stack, each part
+   rounded as ralloc rounds it: the arena fills at the same call it did when
+   they were four. */
 static bc_act *vm_activation(filo_ctx *ctx, const bc_fn *fn, frame *parent, const filo_value *args,
                              uint32_t n) {
-    bc_act *a = ralloc(ctx, sizeof(bc_act));
-    frame *f = ralloc(ctx, sizeof(frame));
-    if (a == NULL || f == NULL) {
-        return NULL;
-    }
-    f->slots = NULL;
-    if (fn->nslots > 0) {
-        f->slots = ralloc(ctx, sizeof(filo_value) * fn->nslots);
-        if (f->slots == NULL) {
+    size_t sa = round8(sizeof(bc_act));
+    size_t sf = round8(sizeof(frame));
+    size_t ss = round8(sizeof(filo_value) * fn->nslots);
+    if (n > fn->nslots) {
+        /* as before: the parts made ahead of the check may not fit */
+        if (ralloc(ctx, sa + sf + ss) == NULL) {
             return NULL;
         }
-        memset(f->slots, 0, sizeof(filo_value) * fn->nslots);
-    }
-    if (n > fn->nslots) {
         (void)filo_fail(ctx, "bytecode: more arguments than the frame holds");
         return NULL;
     }
-    if (n > 0 && f->slots != NULL) {
-        memcpy(f->slots, args, sizeof(filo_value) * n);
+    /* at least one value, so the stack is never NULL: every access is
+       checked against maxstack first */
+    size_t sk = sizeof(filo_value) * (fn->maxstack > 0 ? fn->maxstack : 1U);
+    uint8_t *p = ralloc(ctx, sa + sf + ss + sk);
+    if (p == NULL) {
+        return NULL;
+    }
+    bc_act *a = (void *)p;
+    frame *f = (void *)(p + sa);
+    f->slots = NULL;
+    if (fn->nslots > 0) {
+        f->slots = (void *)(p + sa + sf);
+        if (n > 0) {
+            memcpy(f->slots, args, sizeof(filo_value) * n);
+        }
+        memset(f->slots + n, 0, sizeof(filo_value) * (fn->nslots - n));
     }
     f->n = fn->nslots;
     f->parent = parent;
     memset(a, 0, sizeof(*a));
-    /* at least one value, so the stack is never NULL: every access is
-       checked against maxstack first */
-    a->stack = ralloc(ctx, sizeof(filo_value) * (fn->maxstack > 0 ? fn->maxstack : 1U));
-    if (a->stack == NULL) {
-        return NULL;
-    }
+    a->stack = (void *)(p + sa + sf + ss);
     a->fn = fn;
     a->f = f;
     a->pc = fn->off;
     return a;
 }
 
-static int vm_push(filo_ctx *ctx, bc_act *a, filo_value v) {
+static inline int vm_push(filo_ctx *ctx, bc_act *a, filo_value v) {
     if (a->sp >= a->fn->maxstack) {
         return filo_fail(ctx, "bytecode: operand stack overflow");
     }
@@ -4686,14 +4775,19 @@ static int vm_push(filo_ctx *ctx, bc_act *a, filo_value v) {
     return FILO_OK;
 }
 
-static int vm_need(filo_ctx *ctx, const bc_act *a, uint32_t n) {
+static inline int vm_need(filo_ctx *ctx, const bc_act *a, uint32_t n) {
     if (a->sp < n) {
         return filo_fail(ctx, "bytecode: operand stack underflow");
     }
     return FILO_OK;
 }
 
-static bool vm_uleb(const uint8_t *code, uint32_t end, uint32_t *pc, uint32_t *out) {
+static inline bool vm_uleb(const uint8_t *code, uint32_t end, uint32_t *pc, uint32_t *out) {
+    if (*pc < end && code[*pc] < 0x80U) {
+        *out = code[*pc];
+        (*pc)++;
+        return true;
+    }
     bc_rd r = {code + *pc, code + end, false};
     *out = rd_uleb(&r);
     *pc = (uint32_t)(r.p - code);
@@ -4833,9 +4927,16 @@ static int vm_callb(filo_ctx *ctx, bc_act **ap, uint32_t argc, uint32_t end) {
         }
         return vm_invoke(ctx, ap, ctx->globals[imp->sym], argc, argc);
     }
+    filo_value *args = &a->stack[a->sp - argc];
+    /* the result over the first argument: built in r and copied, it is
+       read back whole right after its parts are stored, which stalls */
+    if (fast_num(imp->fop, args, argc, args)) {
+        a->sp -= argc - 1;
+        return FILO_OK;
+    }
     filo_value r;
     memset(&r, 0, sizeof(r));
-    if (call_entry(ctx, imp->builtin, &a->stack[a->sp - argc], argc, &r) != FILO_OK) {
+    if (call_entry(ctx, imp->builtin, args, argc, &r) != FILO_OK) {
         return FILO_ERR;
     }
     a->sp -= argc;
@@ -6519,6 +6620,108 @@ static int b_not(filo_ctx *ctx, const filo_value *args, uint32_t n, filo_value *
     }
     *out = filo_bool(negated);
     return FILO_OK;
+}
+
+static uint8_t fast_op(filo_builtin fn) {
+    static const struct {
+        filo_builtin fn;
+        uint8_t fop;
+    } ops[] = {
+        {b_add, FOP_ADD}, {b_sub, FOP_SUB}, {b_mul, FOP_MUL}, {b_div, FOP_DIV},
+        {b_mod, FOP_MOD}, {b_lt, FOP_LT},   {b_le, FOP_LE},   {b_gt, FOP_GT},
+        {b_ge, FOP_GE},   {b_eq, FOP_EQ},   {b_ne, FOP_NE},   {b_not, FOP_NOT},
+    };
+    for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
+        if (ops[i].fn == fn) {
+            return ops[i].fop;
+        }
+    }
+    return FOP_NONE;
+}
+
+/* The builtin fop on two numbers, or not on a boolean, computed as the
+   builtin computes it, operation for operation, so the double is the same.
+   False when it is anything else, an error included: the builtin runs. */
+static FILO_HOT_INLINE bool fast_num(uint8_t fop, const filo_value *v, uint32_t n,
+                                     filo_value *out) {
+    if (fop == FOP_NOT) {
+        if (n != 1 || v[0].kind != FILO_BOOL) {
+            return false;
+        }
+        bool negated = true;
+        if (v[0].u.b) {
+            negated = false;
+        }
+        *out = filo_bool(negated);
+        return true;
+    }
+    if (fop == FOP_NONE || n != 2 || v[0].kind != FILO_NUMBER || v[1].kind != FILO_NUMBER) {
+        return false;
+    }
+    double a = v[0].u.num;
+    double b = v[1].u.num;
+    double r = 0;
+    switch (fop) {
+    case FOP_ADD:
+        r += a; /* from 0 as b_add: (+ -0 -0) is 0 */
+        r += b;
+        break;
+    case FOP_SUB:
+        r = a - b;
+        break;
+    case FOP_MUL:
+        r = 1;
+        r *= a;
+        r *= b;
+        break;
+    case FOP_DIV:
+        if (b == 0) {
+            return false;
+        }
+        r = a / b;
+        break;
+    case FOP_MOD: {
+        /* integers below 2^53 only: there the C remainder is fmod_exact's,
+           but for the sign of a zero, which is the dividend's */
+        const double big = 9007199254740992.0;
+        if (b == 0 || !(a > -big && a < big && b > -big && b < big)) {
+            return false;
+        }
+        int64_t ia = (int64_t)a;
+        int64_t ib = (int64_t)b;
+        if ((double)ia != a || (double)ib != b) {
+            return false;
+        }
+        r = (double)(ia % ib);
+        if (r == 0 && (double_bits(a) >> 63U) != 0) {
+            r = -r;
+        }
+        if (r != 0 && (r < 0) != (b < 0)) {
+            r += b;
+        }
+        break;
+    }
+    case FOP_LT:
+        *out = filo_bool(a < b);
+        return true;
+    case FOP_LE:
+        *out = filo_bool(a <= b);
+        return true;
+    case FOP_GT:
+        *out = filo_bool(a > b);
+        return true;
+    case FOP_GE:
+        *out = filo_bool(a >= b);
+        return true;
+    case FOP_EQ:
+        *out = filo_bool(a == b);
+        return true;
+    default:
+        *out = filo_bool(a != b);
+        return true;
+    }
+    *out = filo_num(r);
+    return true;
 }
 
 static int b_string(filo_ctx *ctx, const filo_value *args, uint32_t n, filo_value *out) {

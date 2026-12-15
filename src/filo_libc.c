@@ -53,40 +53,66 @@ size_t filo_libc_num_to_str(void *user, double x, char *dst, size_t cap) {
     if (x == 0) {
         return (size_t)snprintf(dst, cap, signbit(x) ? "-0" : "0");
     }
-    char sci[40];
-    int prec = 0;
-    for (prec = 0; prec < 17; prec++) {
-        (void)snprintf(sci, sizeof(sci), "%.*e", prec, x);
-        double back = strtod(sci, NULL);
-        if (back == x) {
-            break;
-        }
-        /* at a power of two the gap above x is twice the one below, so the
-           digits on the far side may read back when the nearest do not:
-           2^-1007 is 7.291122019556398e-304, not ...397 nor ...3975 */
-        other_side(sci, sizeof(sci), fabs(back) < fabs(x));
-        if (strtod(sci, NULL) == x) {
-            break;
-        }
-    }
-    /* sci is like -1.2345e+05: split into sign, digits and exponent */
-    const char *p = sci;
     bool neg = false;
-    if (*p == '-') {
-        neg = true;
-        p++;
-    }
     char digits[24];
     size_t nd = 0;
-    while (*p != 'e' && *p != '\0') {
-        if (*p != '.') {
-            digits[nd] = *p;
+    int exp = 0;
+    if (x > -9007199254740992.0 && x < 9007199254740992.0 && x == (double)(int64_t)x) {
+        /* an integer below 2^53: a shorter text would be at least 1 away,
+           past half its spacing, so its own digits are the shortest */
+        neg = x < 0;
+        uint64_t u = (uint64_t)(neg ? -(int64_t)x : (int64_t)x);
+        char rev[24];
+        size_t k = 0;
+        while (u > 0) {
+            rev[k] = (char)('0' + (int)(u % 10U));
+            k++;
+            u /= 10U;
+        }
+        exp = (int)k - 1;
+        size_t low = 0;
+        while (low < k && rev[low] == '0') {
+            low++;
+        }
+        while (k > low) {
+            k--;
+            digits[nd] = rev[k];
             nd++;
         }
-        p++;
+        digits[nd] = '\0';
+    } else {
+        char sci[40];
+        int prec = 0;
+        for (prec = 0; prec < 17; prec++) {
+            (void)snprintf(sci, sizeof(sci), "%.*e", prec, x);
+            double back = strtod(sci, NULL);
+            if (back == x) {
+                break;
+            }
+            /* at a power of two the gap above x is twice the one below, so the
+               digits on the far side may read back when the nearest do not:
+               2^-1007 is 7.291122019556398e-304, not ...397 nor ...3975 */
+            other_side(sci, sizeof(sci), fabs(back) < fabs(x));
+            if (strtod(sci, NULL) == x) {
+                break;
+            }
+        }
+        /* sci is like -1.2345e+05: split into sign, digits and exponent */
+        const char *p = sci;
+        if (*p == '-') {
+            neg = true;
+            p++;
+        }
+        while (*p != 'e' && *p != '\0') {
+            if (*p != '.') {
+                digits[nd] = *p;
+                nd++;
+            }
+            p++;
+        }
+        digits[nd] = '\0';
+        exp = (int)strtol(p + 1, NULL, 10); /* exponent of the first digit */
     }
-    digits[nd] = '\0';
-    int exp = (int)strtol(p + 1, NULL, 10); /* exponent of the first digit */
     char out[48];
     size_t n = 0;
     if (neg) {
