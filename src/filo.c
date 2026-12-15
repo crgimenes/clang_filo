@@ -1064,6 +1064,8 @@ typedef struct {
 struct filo_instr {
     uint8_t op;
     uint8_t fop;   /* OP_CALLB: what fast_num does inline, FOP_NONE for nothing */
+    uint8_t fast;  /* OP_CALLB: levels of fast calls over leaves from here, 0 for none */
+    uint8_t nodes; /* and the nodes they count */
     uint32_t line; /* of the node it was lowered from; 0 when made up */
     uint32_t col;
     uint32_t a;
@@ -1098,7 +1100,7 @@ enum {
     FOP_NE,
     FOP_NOT,
 };
-enum { FAST_ARGS_MAX = 2 };
+enum { FAST_ARGS_MAX = 2, FAST_LEVELS = 4 };
 static uint8_t fast_op(filo_builtin fn);
 static FILO_HOT_INLINE bool fast_num(uint8_t fop, const filo_value *v, uint32_t n, filo_value *out);
 
@@ -1429,6 +1431,32 @@ static filo_instr *new_instr(lowerer *lw, uint8_t op) {
     in->line = lw->line;
     in->col = lw->col;
     return in;
+}
+
+/* Marks a fast call whose arguments are constants, locals or such calls, a
+   few levels deep: eval takes it whole. */
+static void fast_shape(filo_instr *in) {
+    if (in->fop == FOP_NONE || in->nargs == 0 || in->nargs > FAST_ARGS_MAX) {
+        return;
+    }
+    uint32_t levels = 1;
+    uint32_t nodes = 1;
+    for (uint32_t i = 0; i < in->nargs; i++) {
+        const filo_instr *arg = in->args[i];
+        if (arg->op == OP_CONST || arg->op == OP_LOCAL) {
+            nodes++;
+            continue;
+        }
+        if (arg->op != OP_CALLB || arg->fast == 0 || arg->fast >= FAST_LEVELS) {
+            return;
+        }
+        nodes += arg->nodes;
+        if (arg->fast + 1U > levels) {
+            levels = arg->fast + 1U;
+        }
+    }
+    in->fast = (uint8_t)levels;
+    in->nodes = (uint8_t)nodes;
 }
 
 static filo_instr *invalid_instr(lowerer *lw, const char *where, const char *msg) {
@@ -1816,6 +1844,7 @@ static const filo_instr *lower_list(lowerer *lw, const node *list) {
         in->fop = fast_op(in->fn);
         in->args = elems + 1;
         in->nargs = n - 1;
+        fast_shape(in);
         return in;
     }
     filo_instr *in = new_instr(lw, OP_CALL);
@@ -2574,19 +2603,75 @@ static FILO_NOINLINE int eval_node(filo_ctx *ctx, const filo_instr *in, filo_val
     return failed_at(ctx, in, rc);
 }
 
-/* A constant or a local is a step like any node, taken here when nothing can
-   stop it, without eval_node's frame: most nodes are these. */
+/* A constant's or a local's value, which reading cannot fail. */
+static FILO_HOT_INLINE bool leaf_value(const filo_ctx *ctx, const filo_instr *in, filo_value *out) {
+    if (in->op == OP_CONST) {
+        *out = in->val;
+        return true;
+    }
+    if (in->op != OP_LOCAL) {
+        return false;
+    }
+    const frame *f = ctx->frame;
+    for (uint32_t i = 0; i < in->a; i++) {
+        f = f->parent; // NOLINT(clang-analyzer-core.NullDereference)
+    }
+    *out = f->slots[in->b]; // NOLINT(clang-analyzer-core.NullDereference)
+    return true;
+}
+
+static FILO_HOT_INLINE bool steps_left(const filo_ctx *ctx, uint32_t n) {
+    uint32_t limit = ctx->limits.step_limit;
+    if (limit == 0) {
+        return true;
+    }
+    if (ctx->steps >= limit) {
+        return false;
+    }
+    return limit - ctx->steps >= n;
+}
+
+/* The value of a call fast_shape marked, as eval_node would give it; false
+   when fast_num cannot take one of its calls. Nothing here writes to ctx. */
+static bool fast_tree(const filo_ctx *ctx, const filo_instr *in, filo_value *out) {
+    filo_value vals[FAST_ARGS_MAX] = {0};
+    for (uint32_t i = 0; i < in->nargs; i++) {
+        const filo_instr *arg = in->args[i];
+        if (arg->op == OP_CALLB) {
+            if (!fast_tree(ctx, arg, &vals[i])) {
+                return false;
+            }
+        } else if (!leaf_value(ctx, arg, &vals[i])) {
+            return false;
+        }
+    }
+    return fast_num(in->fop, vals, in->nargs, out);
+}
+
+/* A leaf, or a tree of fast arithmetic, is taken here when nothing can stop
+   it: the steps and depths its nodes would take in eval_node all fit, so it
+   ends where eval_node would, with the same count. Anything else goes the
+   long way, which also says where a limit hit. Most nodes are these. */
 static int eval(filo_ctx *ctx, const filo_instr *in, filo_value *out) {
-    if ((in->op == OP_CONST || (in->op == OP_LOCAL && in->a == 0)) &&
-        ctx->host.should_stop == NULL && ctx->depth < FILO_EVAL_DEPTH_MAX &&
-        (ctx->limits.step_limit == 0 || ctx->steps < ctx->limits.step_limit)) {
+    if (ctx->host.should_stop != NULL) {
+        return eval_node(ctx, in, out);
+    }
+    if (ctx->depth < FILO_EVAL_DEPTH_MAX && steps_left(ctx, 1) && leaf_value(ctx, in, out)) {
         ctx->steps++;
-        if (in->op == OP_CONST) {
-            *out = in->val;
+        return FILO_OK;
+    }
+    if (in->fast == 1 && ctx->depth + 1 < FILO_EVAL_DEPTH_MAX && steps_left(ctx, in->nodes)) {
+        filo_value vals[FAST_ARGS_MAX] = {0};
+        for (uint32_t i = 0; i < in->nargs; i++) {
+            (void)leaf_value(ctx, in->args[i], &vals[i]);
+        }
+        if (fast_num(in->fop, vals, in->nargs, out)) {
+            ctx->steps += in->nodes;
             return FILO_OK;
         }
-        const frame *f = ctx->frame;
-        *out = f->slots[in->b]; // NOLINT(clang-analyzer-core.NullDereference)
+    } else if (in->fast > 1 && ctx->depth + in->fast < FILO_EVAL_DEPTH_MAX &&
+               steps_left(ctx, in->nodes) && fast_tree(ctx, in, out)) {
+        ctx->steps += in->nodes;
         return FILO_OK;
     }
     return eval_node(ctx, in, out);

@@ -1111,6 +1111,11 @@ static void test_fast_leaves_step_as_nodes(void) {
         "(do (def s (fn (n) (if (= n 0) 0 (+ (s (- n 1)) n)))) (s 300))",
         "(do (def s (fn (n) (if (= n 0) 0 (do (+ (s (- n 1)) n))))) (s 300))",
         "(do (def s (fn (n) (if (= n 0) 0 (do (do (- n (s (- n 1)))))))) (s 300))",
+        "(fold (fn (a x) (+ a (* (- x 1) (+ x (% x 3))))) 0 (range 20))",
+        "(fold (fn (a x) (+ (+ (+ (+ (+ a x) 1) 2) 3) (* x x))) 0 (range 20))",
+        "(let ((x ((fn (q) q) 4))) (+ 1 (* 2 (- x (/ x 0)))))",
+        "(let ((x ((fn (q) q) \"a\"))) (+ 1 (* 2 (- 3 x))))",
+        "(let ((x ((fn (q) q) 4))) (< (+ x 1) (not (= x 4))))",
     };
     char fast[FILO_ERROR_MAX + 128];
     char slow[FILO_ERROR_MAX + 128];
@@ -1128,6 +1133,31 @@ static void test_fast_leaves_step_as_nodes(void) {
                 printf("FAIL %s at %u steps: %s, want %s\n", srcs[i], l, fast, slow);
                 failures++;
                 break;
+            }
+        }
+    }
+    /* arithmetic at the bottom of a recursion, the depth limit falling on
+       each of its levels in turn */
+    static const char *const wraps[][2] = {
+        {"", ""},
+        {"(do ", ")"},
+        {"(do (do ", "))"},
+        {"(do (do (do ", ")))"},
+    };
+    char src[256];
+    for (int k = 160; k < 175; k++) {
+        for (size_t w = 0; w < sizeof(wraps) / sizeof(wraps[0]); w++) {
+            (void)snprintf(
+                src, sizeof(src),
+                "(do (def s (fn (n) (if (= n 0) (+ (* (+ n 1) (- 2 n)) (- n (* n 3))) (+ 1 "
+                "(s (- n 1)))))) %s(s %d)%s)",
+                wraps[w][0], k, wraps[w][1]);
+            filo_limits all = {0, 1000};
+            run_record(&filo_libc_host, src, &all, fast, sizeof(fast));
+            run_record(&polled, src, &all, slow, sizeof(slow));
+            if (strcmp(fast, slow) != 0) {
+                printf("FAIL %s: %s, want %s\n", src, fast, slow);
+                failures++;
             }
         }
     }
