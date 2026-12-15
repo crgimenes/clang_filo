@@ -1116,6 +1116,9 @@ static void test_fast_leaves_step_as_nodes(void) {
         "(let ((x ((fn (q) q) 4))) (+ 1 (* 2 (- x (/ x 0)))))",
         "(let ((x ((fn (q) q) \"a\"))) (+ 1 (* 2 (- 3 x))))",
         "(let ((x ((fn (q) q) 4))) (< (+ x 1) (not (= x 4))))",
+        "(do (def k 3) (def f (fn (x) (+ x k))) (def k \"a\") (list (f 1) k))",
+        "(do (def g (fn () h)) (g) (def h 1))",
+        "(do (f 1) (def f (fn (x) x)))",
     };
     char fast[FILO_ERROR_MAX + 128];
     char slow[FILO_ERROR_MAX + 128];

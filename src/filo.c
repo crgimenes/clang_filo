@@ -2042,7 +2042,10 @@ int filo_call(filo_ctx *ctx, const filo_value *fnv, const filo_value *args, uint
             ctx->recursion--;
             return FILO_ERR;
         }
-        memcpy(slots, args, sizeof(filo_value) * n);
+        /* not memcpy: with n unknown it is a libc call, an eighth of a fold */
+        for (uint32_t i = 0; i < n; i++) {
+            slots[i] = args[i];
+        }
     }
     int rc = run_func(ctx, fn, slots, n, out);
     if (rc == FILO_OK && ctx->escapes == escapes) {
@@ -2603,10 +2606,18 @@ static FILO_NOINLINE int eval_node(filo_ctx *ctx, const filo_instr *in, filo_val
     return failed_at(ctx, in, rc);
 }
 
-/* A constant's or a local's value, which reading cannot fail. */
+/* A constant's, a local's or a defined global's value, which reading cannot
+   fail. */
 static FILO_HOT_INLINE bool leaf_value(const filo_ctx *ctx, const filo_instr *in, filo_value *out) {
     if (in->op == OP_CONST) {
         *out = in->val;
+        return true;
+    }
+    if (in->op == OP_GLOBAL) {
+        if (!ctx->defined[in->a]) {
+            return false;
+        }
+        *out = ctx->globals[in->a];
         return true;
     }
     if (in->op != OP_LOCAL) {
